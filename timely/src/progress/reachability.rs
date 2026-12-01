@@ -778,6 +778,37 @@ impl<T:Timestamp> Tracker<T> {
         &self.per_operator[index]
     }
 
+    /// Indicates whether input `port` of `node` fails to support some capability that `node` holds.
+    ///
+    /// An input supports a capability when some element of the input's frontier, advanced along a summary from the input to the capability's output, is less or equal to the capability.
+    /// A capability at an output the input does not connect to is not supported by that input.
+    /// It suffices to consider the minimal capabilities at each output: one that is supported makes every capability above it supported.
+    pub fn unsupported_capability(&self, node: usize, port: usize) -> bool {
+        let operator = &self.per_operator[node];
+        if operator.cap_counts == 0 { return false; }
+        let frontier = operator.targets[port].implications.frontier();
+        // Summaries from the input, grouped by output port in increasing order.
+        let summaries = (&self.nodes).get(node).get(port);
+        let mut supported = 0;
+        let mut lower = 0;
+        while lower < summaries.len() {
+            let output = summaries.get(lower).0;
+            let mut upper = lower + 1;
+            while upper < summaries.len() && summaries.get(upper).0 == output { upper += 1; }
+            for capability in operator.sources[output].pointstamps.frontier().iter() {
+                let is_supported = (lower .. upper).any(|index| {
+                    let summary = &summaries.get(index).1;
+                    frontier.iter().any(|time| summary.results_in(time).is_some_and(|time| time.less_equal(capability)))
+                });
+                if !is_supported { return true; }
+                supported += 1;
+            }
+            lower = upper;
+        }
+        // Any remaining capabilities sit at outputs this input does not connect to.
+        supported < operator.cap_counts
+    }
+
     /// Indicates if pointstamp is in the scope-wide frontier.
     ///
     /// Such a pointstamp would, if removed from `self.pointstamps`, cause a change

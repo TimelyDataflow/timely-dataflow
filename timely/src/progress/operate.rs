@@ -68,7 +68,17 @@ pub trait Operate<T: Timestamp> {
 pub enum FrontierInterest {
     /// Never interested in frontier changes, as for example the `map()` and `filter()` operators.
     Never,
-    /// Interested when the operator holds capabilities.
+    /// Interested when, after a frontier change, the input no longer supports some capability the operator holds.
+    ///
+    /// An input supports a capability when some element of the input's frontier, advanced along a summary from the input to the capability's output, is less or equal to the capability.
+    /// While the input supports every capability, its frontier alone holds each connected output's frontier at or below the operator's capabilities, and changes do not schedule the operator.
+    /// Once some capability is unsupported, including one the frontier passed earlier, each change schedules the operator.
+    /// A capability at an output the input does not connect to is not supported by that input.
+    ///
+    /// With identity summaries, an operator that waits for an input time to complete should hold a capability less or equal to that time.
+    ///
+    /// In a nested scope, the parent schedules the scope based on the capabilities the scope reports at its outputs.
+    /// A capability that cannot reach the dataflow's root scope does not keep the operator awake.
     IfCapability,
     /// Always interested in frontier changes, as for example the `probe()` and `capture()` operators.
     Always,

@@ -194,6 +194,9 @@ where
         activations.borrow_mut().activate(&self.path[..]);
 
         // The subgraph's per-input interest is conservatively the max across all children's inputs.
+        // An `IfCapability` child is covered by the subgraph's own `IfCapability`.
+        // While the scope's inputs support every capability the scope reports at an output, that output's frontier is at or below those capabilities whatever the children do.
+        // So a child that sleeps through such a change delays no output frontier.
         let max_interest = children.iter()
             .flat_map(|c| c.notify.iter().copied())
             .max()
@@ -210,6 +213,7 @@ where
             activations,
             temp_active: BinaryHeap::new(),
             maybe_shutdown: Vec::new(),
+            maybe_unsupported: Vec::new(),
             children,
             input_messages: self.input_messages,
             output_capabilities: vec![MutableAntichain::new(); self.outputs],
@@ -254,6 +258,8 @@ where
     activations: Rc<RefCell<Activations>>,
     temp_active: BinaryHeap<Reverse<usize>>,
     maybe_shutdown: Vec<usize>,
+    // `IfCapability` inputs whose frontiers changed, to check against their operators' capabilities.
+    maybe_unsupported: Vec<(usize, usize)>,
 
     // shared state written to by the datapath, counting records entering this subgraph instance.
     input_messages: Vec<Rc<RefCell<ChangeBatch<TInner>>>>,
@@ -500,7 +506,11 @@ where
                 // Activate based on expressed frontier interest for this input.
                 let activate = match self.children[location.node].notify[port] {
                     FrontierInterest::Always => true,
-                    FrontierInterest::IfCapability => { operators[location.node].cap_counts > 0 }
+                    FrontierInterest::IfCapability => {
+                        // Checked once all changes are in; the check needs the tracker, which `pushed` borrows.
+                        if operators[location.node].cap_counts > 0 { self.maybe_unsupported.push((location.node, port)); }
+                        false
+                    }
                     FrontierInterest::Never => false,
                 };
                 if activate { self.temp_active.push(Reverse(location.node)); }
@@ -511,6 +521,15 @@ where
                     .borrow_mut()
                     .frontiers[port]
                     .update(time, diff);
+            }
+        }
+
+        // Schedule `IfCapability` children whose changed inputs no longer support a capability they hold.
+        self.maybe_unsupported.sort_unstable();
+        self.maybe_unsupported.dedup();
+        for (child_index, port) in self.maybe_unsupported.drain(..) {
+            if self.pointstamp_tracker.unsupported_capability(child_index, port) {
+                self.temp_active.push(Reverse(child_index));
             }
         }
 
