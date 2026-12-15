@@ -81,8 +81,11 @@ impl<'scope, T: Timestamp> UnorderedInput<'scope, T> for Scope<'scope, T> {
 
         let (output, registrar) = Tee::<T, CB::Container>::new();
         let internal = Rc::new(RefCell::new(ChangeBatch::new()));
-        // let produced = Rc::new(RefCell::new(ChangeBatch::new()));
         let cap = Capability::new(T::minimum(), Rc::clone(&internal));
+        // Discard the +1 from Capability::new. initialize() accounts for one
+        // initial capability per worker. Leave subsequent changes, including
+        // those made during construction, for schedule() to report.
+        internal.borrow_mut().clear();
         let counter = Counter::new(output);
         let produced = Rc::clone(counter.produced());
         let counter = Output::new(counter, Rc::clone(&internal), 0);
@@ -135,9 +138,7 @@ impl<T:Timestamp> Operate<T> for UnorderedOperator<T> {
     fn outputs(&self) -> usize { 1 }
 
     fn initialize(self: Box<Self>) -> (Connectivity<<T as Timestamp>::Summary>, Rc<RefCell<SharedProgress<T>>>, Box<dyn Schedule>) {
-        for (time, count) in self.internal.borrow_mut().drain() {
-            self.shared_progress.borrow_mut().internals[0].update(time, count * (self.peers as i64));
-        }
+        self.shared_progress.borrow_mut().internals[0].update(T::minimum(), self.peers as i64);
         (Vec::new(), Rc::clone(&self.shared_progress), self)
     }
 

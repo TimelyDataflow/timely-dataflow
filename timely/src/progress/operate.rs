@@ -53,6 +53,10 @@ pub trait Operate<T: Timestamp> {
     /// Importantly, it also indicates the initial internal capabilities for all of its outputs.
     /// This must happen at this moment, as it is the only moment where an operator is allowed to
     /// safely "create" capabilities without basing them on other, prior capabilities.
+    ///
+    /// Each worker installs these counts directly, even for a local operator.
+    /// Report the same initial sum across workers here and leave subsequent
+    /// worker-local changes for `schedule` to report.
     fn initialize(self: Box<Self>) -> (Connectivity<T::Summary>, Rc<RefCell<SharedProgress<T>>>, Box<dyn Schedule>);
 
     /// Indicates for each input whether the operator should be invoked when that input's frontier changes.
