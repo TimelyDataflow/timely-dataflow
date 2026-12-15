@@ -81,8 +81,12 @@ impl<'scope, T: Timestamp> UnorderedInput<'scope, T> for Scope<'scope, T> {
 
         let (output, registrar) = Tee::<T, CB::Container>::new();
         let internal = Rc::new(RefCell::new(ChangeBatch::new()));
-        // let produced = Rc::new(RefCell::new(ChangeBatch::new()));
         let cap = Capability::new(T::minimum(), Rc::clone(&internal));
+        // Discard the +1 left here when we created `cap`.
+        // `schedule()` drains this buffer for exchange with other workers, and
+        // we only want to communicate changes to the initial capability.
+        // `initialize()` installs the baseline of `+peers` without broadcasting it.
+        internal.borrow_mut().clear();
         let counter = Counter::new(output);
         let produced = Rc::clone(counter.produced());
         let counter = Output::new(counter, Rc::clone(&internal), 0);
@@ -135,9 +139,9 @@ impl<T:Timestamp> Operate<T> for UnorderedOperator<T> {
     fn outputs(&self) -> usize { 1 }
 
     fn initialize(self: Box<Self>) -> (Connectivity<<T as Timestamp>::Summary>, Rc<RefCell<SharedProgress<T>>>, Box<dyn Schedule>) {
-        for (time, count) in self.internal.borrow_mut().drain() {
-            self.shared_progress.borrow_mut().internals[0].update(time, count * (self.peers as i64));
-        }
+        // Account for one capability at the minimum per worker.
+        // Each worker installs this count directly in its progress tracker.
+        self.shared_progress.borrow_mut().internals[0].update(T::minimum(), self.peers as i64);
         (Vec::new(), Rc::clone(&self.shared_progress), self)
     }
 
