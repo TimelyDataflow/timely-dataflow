@@ -12,7 +12,7 @@ use crate::scheduling::{Schedule, Activations};
 
 use crate::progress::{Source, Target};
 use crate::progress::{Timestamp, Operate, operate::SharedProgress, Antichain};
-use crate::progress::operate::{FrontierInterest, Connectivity, PortConnectivityBuilder};
+use crate::progress::operate::{FrontierInterest, FrontierStatus, Connectivity, PortConnectivityBuilder};
 use crate::Container;
 use crate::dataflow::{Stream, Scope, OperatorSlot};
 use crate::dataflow::channels::pushers::Tee;
@@ -85,7 +85,8 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
     /// Return a reference to the operator's shape
     pub fn shape(&self) -> &OperatorShape { &self.shape }
 
-    /// Sets frontier interest for a specific input.
+    /// Sets initial frontier interest for a specific input.
+    /// The operator can change it through [`SharedProgress::interests`] when scheduled.
     pub fn set_notify_for(&mut self, input: usize, notify: FrontierInterest) {
         self.shape.notify[input] = notify;
     }
@@ -177,12 +178,16 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
         let inputs = self.shape.inputs;
         let outputs = self.shape.outputs;
 
+        let mut progress = SharedProgress::new(inputs, outputs);
+        // Start with one capability per output on this worker, even if the
+        // operator first selects IfCapability after some activations.
+        progress.interests.status = FrontierStatus::Local { outputs: outputs as i64, input_held: false };
         let operator = OperatorCore {
             shape: self.shape,
             address: self.address,
             activations: self.scope.activations(),
             logic,
-            shared_progress: Rc::new(RefCell::new(SharedProgress::new(inputs, outputs))),
+            shared_progress: Rc::new(RefCell::new(progress)),
             summary: self.summary.into_iter().map(|b| b.freeze()).collect(),
         };
 
@@ -235,7 +240,7 @@ where
         // Request the operator to be scheduled at least once.
         self.activations.borrow_mut().activate(&self.address[..]);
 
-        // by default, we reserve a capability for each output port at `Default::default()`.
+        // Each worker installs the global count at the minimum on every output.
         self.shared_progress
             .borrow_mut()
             .internals

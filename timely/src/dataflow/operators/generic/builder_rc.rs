@@ -18,7 +18,7 @@ use crate::dataflow::operators::capability::Capability;
 use crate::dataflow::operators::generic::handles::{InputHandleCore, new_input_handle};
 use crate::dataflow::operators::generic::operator_info::OperatorInfo;
 use crate::dataflow::operators::generic::builder_raw::OperatorShape;
-use crate::progress::operate::{FrontierInterest, PortConnectivity, PortConnectivityBuilder};
+use crate::progress::operate::{FrontierInterest, FrontierInterests, FrontierStatus, PortConnectivity, PortConnectivityBuilder};
 
 use super::builder_raw::OperatorBuilder as OperatorBuilderRaw;
 
@@ -51,7 +51,8 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
         }
     }
 
-    /// Sets frontier interest for a specific input.
+    /// Sets initial frontier interest for a specific input.
+    /// Use [`Self::build_with_interest`] to change it as the operator runs.
     pub fn set_notify_for(&mut self, input: usize, notify: FrontierInterest) {
         self.builder.set_notify_for(input, notify);
     }
@@ -87,7 +88,7 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
         let shared_summary = Rc::new(OnceCell::new());
         self.summaries.push((Rc::clone(&shared_summary), connection.into_iter().collect()));
 
-        new_input_handle(input, Rc::clone(&self.internal), shared_summary)
+        new_input_handle(input, Rc::downgrade(&self.internal), shared_summary)
     }
 
     /// Adds a new output to a generic operator builder, returning the `Push` implementor to use.
@@ -169,12 +170,59 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
     /// should be mindful of monomorphization bloat. Callers with many closures
     /// should consider erasing their variation, for example via `Box<dyn ...>`.
     ///
-    /// This method calls `build_typed` directly using a new closure, mirroring
-    /// the variation in `L`, rather than forcing it to be reboxed via `build`.
-    pub fn build_reschedule_typed<B, L>(mut self, constructor: B)
+    /// This method delegates to [`Self::build_with_interest`] without boxing the closure.
+    pub fn build_reschedule_typed<B, L>(self, constructor: B)
     where
         B: FnOnce(Vec<Capability<T>>) -> L,
         L: FnMut(&[MutableAntichain<T>])->bool+'static
+    {
+        self.build_with_interest(|caps| {
+            let mut logic = constructor(caps);
+            move |frontiers, _| logic(frontiers)
+        })
+    }
+
+    /// Like [`Self::build_reschedule`], with mutable frontier interest for each input.
+    ///
+    /// Changes persist across activations on this worker. Process any work already
+    /// ready at the supplied frontiers before waiting for another change. If private
+    /// state changes between turns, use an activator to let the operator run again.
+    /// The return value still indicates whether the operator has incomplete work.
+    ///
+    /// This sink receives times to watch. It only needs frontier changes while
+    /// there are times left to report.
+    ///
+    /// ```
+    /// use timely::dataflow::channels::pact::Pipeline;
+    /// use timely::dataflow::operators::{Input, generic::builder_rc::OperatorBuilder};
+    /// use timely::progress::operate::FrontierInterest::{Always, Never};
+    ///
+    /// timely::example(|scope| {
+    ///     let (mut input, stream) = scope.new_input::<Vec<u64>>();
+    ///     let mut op = OperatorBuilder::new("Watch".into(), scope);
+    ///     let mut data = op.new_input(stream, Pipeline);
+    ///     op.set_notify_for(0, Never);
+    ///     op.build_with_interest(|_| {
+    ///         let mut pending = Vec::new();
+    ///         move |frontiers, interests| {
+    ///             data.for_each(|_, times| pending.append(times));
+    ///             pending.retain(|time| {
+    ///                 let blocked = frontiers[0].less_equal(time);
+    ///                 if !blocked { println!("Time {time} is complete"); }
+    ///                 blocked
+    ///             });
+    ///             interests.set(0, if pending.is_empty() { Never } else { Always });
+    ///             false
+    ///         }
+    ///     });
+    ///     input.send(5);
+    ///     input.advance_to(6);
+    /// });
+    /// ```
+    pub fn build_with_interest<B, L>(mut self, constructor: B)
+    where
+        B: FnOnce(Vec<Capability<T>>) -> L,
+        L: FnMut(&[MutableAntichain<T>], &mut FrontierInterests)->bool+'static
     {
         // Freeze the per-input connectivity, now complete, for runtime readers.
         for (cell, builder) in std::mem::take(&mut self.summaries) {
@@ -202,7 +250,7 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
         let raw_logic =
         move |progress: &mut SharedProgress<T>| {
             bookkeeping.drain_frontiers(progress);
-            let result = logic(bookkeeping.frontiers());
+            let result = logic(bookkeeping.frontiers(), &mut progress.interests);
             bookkeeping.publish_progress(progress);
             result
         };
@@ -212,7 +260,7 @@ impl<'scope, T: Timestamp> OperatorBuilder<'scope, T> {
 
     /// Create initial capabilities, one per output, and clear their creation evidence.
     ///
-    /// This method is specifically outlined from `Self::build_reschedule_typed` to avoid
+    /// This method is specifically outlined from `Self::build_with_interest` to avoid
     /// monomorphization bloat, as it depends only on `T`, not on the closures.
     fn mint_capabilities(&self) -> Vec<Capability<T>> {
         let mut capabilities = Vec::with_capacity(self.internal.borrow().len());
@@ -263,6 +311,11 @@ impl<T: Timestamp> ProgressBookkeeping<T> {
 
     /// Publish consumed, internal, and produced changes back to `SharedProgress`.
     fn publish_progress(&self, progress: &mut SharedProgress<T>) {
+        // Handles have weak references. Each outstanding input capability
+        // keeps one strong reference in addition to our own.
+        if let FrontierStatus::Local { input_held, .. } = &mut progress.interests.status {
+            *input_held = Rc::strong_count(&self.internal) > 1;
+        }
         // move batches of consumed changes.
         for (progress, consumed) in progress.consumeds.iter_mut().zip(self.consumed.iter()) {
             consumed.borrow_mut().drain_into(progress);

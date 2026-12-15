@@ -209,7 +209,9 @@ For example, a `map` operator has one input and one output with an identity summ
 
 This information is essential for understanding the progress guarantees of a dataflow. If you are trying to understand why a particular timestamp is not yet "complete" at some point in the graph, the operator summaries tell you which paths could still produce data at that timestamp.
 
-The `notify` field has one `FrontierInterest` per input port: whether the operator asks to be scheduled when that input's frontier changes (`Always`), only while it holds capabilities (`IfCapability`), or never (`Never`). A scope such as a region reports the strongest interest among its children, and at least `IfCapability`, so an `Always` child keeps its whole region scheduled as frontiers move. Joining `notify` with `OperatesEvent` names shows which operators those are.
+The `notify` field records the policy for each input at construction. An operator can ask for a turn on every frontier change (`Always`), while this worker holds a capability for the operator (`IfCapability`), or never on account of the frontier (`Never`). A region reports the strongest policy among its children. Joining `notify` with `OperatesEvent` names identifies the operators that can ask for these turns.
+
+An operator built with `build_with_interest` can change its policy for each input while it runs. A region tracks how many children currently want frontier changes on this worker. Even a region with no outputs can contain an interested child. A region may also need a turn to send a deferred progress update. The summary log does not record these changing conditions.
 
 ## Additional Log Streams
 
