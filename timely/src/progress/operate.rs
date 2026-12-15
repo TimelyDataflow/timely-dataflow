@@ -11,8 +11,8 @@ use crate::progress::{Timestamp, ChangeBatch, Antichain};
 /// This trait describes the methods necessary to present as a dataflow operator.
 /// This trait is a "builder" for operators, in that it reveals the structure of the operator
 /// and its requirements, but then (through `initialize`) consumes itself to produce a boxed
-/// schedulable object. At the moment of initialization, the values of the other methods are
-/// captured and frozen.
+/// schedulable object. The topology is fixed at initialization. Frontier interest can
+/// subsequently change each time the operator runs.
 pub trait Operate<T: Timestamp> {
 
     /// Indicates if the operator is strictly local to this worker.
@@ -57,10 +57,10 @@ pub trait Operate<T: Timestamp> {
 
     /// Indicates for each input whether the operator should be invoked when that input's frontier changes.
     ///
-    /// Returns a `Vec<FrontierInterest>` with one entry per input. Each entry describes whether
-    /// frontier changes on that input should cause the operator to be scheduled. The conservative
-    /// default is `Always` for each input.
-    fn notify_me(&self) -> &[FrontierInterest];// { &vec![FrontierInterest::Always; self.inputs()] }
+    /// Initial policy, one entry per input. A scope reports its children's strongest
+    /// initial policy. The parent copies these into [`SharedProgress::interests`]
+    /// before the first activation.
+    fn notify_me(&self) -> &[FrontierInterest];
 }
 
 /// The ways in which an operator can express interest in activation when an input frontier changes.
@@ -68,7 +68,11 @@ pub trait Operate<T: Timestamp> {
 pub enum FrontierInterest {
     /// Never interested in frontier changes, as for example the `map()` and `filter()` operators.
     Never,
-    /// Interested when the operator holds capabilities.
+    /// Interested while this worker holds an input or output capability for the operator.
+    ///
+    /// The generic builders count local output capabilities. The reference-counted
+    /// builder also accounts for retained input capabilities. A custom [`Operate`]
+    /// implementation without ownership information gets a turn on every change.
     IfCapability,
     /// Always interested in frontier changes, as for example the `probe()` and `capture()` operators.
     Always,
@@ -180,6 +184,85 @@ impl<TS: crate::PartialOrder> FromIterator<(usize, Antichain<TS>)> for PortConne
     }
 }
 
+/// Per-input frontier interest on this worker.
+///
+/// Each input starts with its value from [`Operate::notify_me`]. Changes made
+/// during an activation take effect when it returns and persist until changed
+/// again. Frontiers continue to accumulate even for inputs set to [`FrontierInterest::Never`].
+/// Data, explicit activations and shutdown can still schedule the operator.
+#[derive(Debug)]
+pub struct FrontierInterests {
+    inputs: Box<[FrontierInterest]>,
+    // Count policies so a single edit can change the summary without scanning other inputs.
+    always: usize,
+    if_capability: usize,
+    pub(crate) status: FrontierStatus,
+}
+
+impl FrontierInterests {
+    /// Returns the current policy for an input.
+    pub fn get(&self, input: usize) -> FrontierInterest {
+        self.inputs[input]
+    }
+
+    /// Sets the policy for future changes to this input's frontier.
+    ///
+    /// Check the current frontier before waiting. Setting a policy does not
+    /// request a callback for changes that have already happened.
+    pub fn set(&mut self, input: usize, interest: FrontierInterest) {
+        use FrontierInterest::{Always, IfCapability};
+        let old = std::mem::replace(&mut self.inputs[input], interest);
+        self.always -= usize::from(old == Always);
+        self.always += usize::from(interest == Always);
+        self.if_capability -= usize::from(old == IfCapability);
+        self.if_capability += usize::from(interest == IfCapability);
+    }
+
+    pub(crate) fn initialize(&mut self, inputs: Box<[FrontierInterest]>) {
+        self.always = inputs.iter().filter(|&&i| i == FrontierInterest::Always).count();
+        self.if_capability = inputs.iter().filter(|&&i| i == FrontierInterest::IfCapability).count();
+        self.inputs = inputs;
+    }
+
+    pub(crate) fn strongest(&self) -> FrontierInterest {
+        if self.always != 0 { FrontierInterest::Always }
+        else if self.if_capability != 0 { FrontierInterest::IfCapability }
+        else { FrontierInterest::Never }
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        !self.inputs.is_empty() && self.status.interested(self.strongest())
+    }
+
+    pub(crate) fn interested(&self, port: usize) -> bool {
+        self.status.interested(self.inputs[port])
+    }
+}
+
+/// Worker-local information for interpreting a policy at scheduling time.
+#[derive(Debug)]
+pub(crate) enum FrontierStatus {
+    /// A custom operator has given us no evidence that it can skip a callback.
+    Untracked,
+    /// Local counts before progress exchange. Input capabilities hold messages
+    /// and do not show up in the changes to output capabilities.
+    Local { outputs: i64, input_held: bool },
+    /// Any child needing a callback or a pending progress retry can wake a scope.
+    Scope(bool),
+}
+
+impl FrontierStatus {
+    fn interested(&self, policy: FrontierInterest) -> bool {
+        match self {
+            Self::Scope(interested) => *interested,
+            Self::Local { outputs, input_held } if policy == FrontierInterest::IfCapability => {
+                *outputs > 0 || *input_held
+            }
+            _ => policy != FrontierInterest::Never,
+        }
+    }
+}
+
 /// Progress information shared between parent and child.
 #[derive(Debug)]
 pub struct SharedProgress<T: Timestamp> {
@@ -197,6 +280,8 @@ pub struct SharedProgress<T: Timestamp> {
     /// progress updates have been exchanged. This lets its parent schedule the recipients sooner,
     /// which changes no counts. Ordinary operators report produced records directly.
     pub pushed: Vec<bool>,
+    /// Current scheduling interests. Update these only during [`Schedule::schedule`].
+    pub interests: FrontierInterests,
 }
 
 impl<T: Timestamp> SharedProgress<T> {
@@ -208,6 +293,12 @@ impl<T: Timestamp> SharedProgress<T> {
             internals: vec![ChangeBatch::new(); outputs],
             produceds: vec![ChangeBatch::new(); outputs],
             pushed: vec![false; outputs],
+            interests: FrontierInterests {
+                inputs: Box::default(),
+                always: 0,
+                if_capability: 0,
+                status: FrontierStatus::Untracked,
+            },
         }
     }
 }

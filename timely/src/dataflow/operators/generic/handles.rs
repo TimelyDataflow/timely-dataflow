@@ -3,7 +3,7 @@
 //! These handles are used by the generic operator interfaces to allow user closures to interact as
 //! the operator would with its input and output streams.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 
@@ -22,7 +22,8 @@ use crate::dataflow::operators::capability::CapabilityTrait;
 /// Handle to an operator's input stream.
 pub struct InputHandleCore<T: Timestamp, C, P: Pull<Message<T, C>>> {
     pull_counter: PullCounter<T, C, P>,
-    internal: Rc<RefCell<Vec<Rc<RefCell<ChangeBatch<T>>>>>>,
+    // Only bookkeeping and live InputCapability values own strong references.
+    internal: Weak<RefCell<Vec<Rc<RefCell<ChangeBatch<T>>>>>>,
     /// Timestamp summaries from this input to each output.
     ///
     /// Each timestamp received through this input may only produce output timestamps
@@ -43,7 +44,8 @@ impl<T: Timestamp, C: Accountable, P: Pull<Message<T, C>>> InputHandleCore<T, C,
         let internal = &self.internal;
         let summaries = &self.summaries;
         self.pull_counter.next_guarded().map(|(guard, bundle)| {
-            (InputCapability::new(Rc::clone(internal), Rc::clone(summaries), guard), &mut bundle.data)
+            let internal = internal.upgrade().expect("input handle outlived its operator");
+            (InputCapability::new(internal, Rc::clone(summaries), guard), &mut bundle.data)
         })
     }
     /// Iterates through pairs of capability and container.
@@ -84,7 +86,7 @@ impl<T: Timestamp, C: Accountable, P: Pull<Message<T, C>>> InputHandleCore<T, C,
 /// Declared separately so that it can be kept private when `InputHandle` is re-exported.
 pub fn new_input_handle<T: Timestamp, C: Accountable, P: Pull<Message<T, C>>>(
     pull_counter: PullCounter<T, C, P>,
-    internal: Rc<RefCell<Vec<Rc<RefCell<ChangeBatch<T>>>>>>,
+    internal: Weak<RefCell<Vec<Rc<RefCell<ChangeBatch<T>>>>>>,
     summaries: Rc<OnceCell<PortConnectivity<T::Summary>>>,
 ) -> InputHandleCore<T, C, P> {
     InputHandleCore {

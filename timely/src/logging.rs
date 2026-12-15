@@ -78,7 +78,8 @@ pub struct OperatesSummaryEvent<TS> {
     pub id: usize,
     /// Timestamp action summaries for (input, output) pairs.
     pub summary: Connectivity<TS>,
-    /// Per input, when the operator asks to be scheduled as that input's frontier changes.
+    /// Per-input scheduling policy at construction. A scope reports the strongest
+    /// initial policy of its children. Interests and progress retries can change at run time.
     pub notify: Vec<FrontierInterest>,
 }
 

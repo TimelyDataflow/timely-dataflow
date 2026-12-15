@@ -19,7 +19,7 @@ use crate::scheduling::activate::Activations;
 use crate::progress::frontier::{MutableAntichain, MutableAntichainFilter};
 use crate::progress::{Timestamp, Operate, operate::SharedProgress};
 use crate::progress::{Location, Port, Source, Target};
-use crate::progress::operate::{FrontierInterest, Connectivity, PortConnectivity, PortConnectivityBuilder};
+use crate::progress::operate::{FrontierInterest, FrontierStatus, Connectivity, PortConnectivity, PortConnectivityBuilder};
 use crate::progress::ChangeBatch;
 use crate::progress::broadcast::Progcaster;
 use crate::progress::reachability;
@@ -193,12 +193,16 @@ where
 
         activations.borrow_mut().activate(&self.path[..]);
 
-        // The subgraph's per-input interest is conservatively the max across all children's inputs.
-        let max_interest = children.iter()
-            .flat_map(|c| c.notify.iter().copied())
+        // Log the strongest policy of the real children. At run time each
+        // scope advertises its own interest, even if it has no outputs.
+        let max_interest = children[1..].iter()
+            .map(|child| child.shared_progress.borrow().interests.strongest())
             .max()
             .unwrap_or(FrontierInterest::Never);
-        let notify_me: Vec<FrontierInterest> = vec![max_interest; inputs];
+        let notify_me = vec![max_interest; inputs];
+        let observing = children[1..].iter().filter(|child| child.observing).count();
+        let mut shared = SharedProgress::new(inputs, outputs);
+        shared.interests.status = FrontierStatus::Scope(observing != 0);
 
         Subgraph {
             name: self.name,
@@ -207,6 +211,7 @@ where
             outputs,
             incomplete,
             incomplete_count,
+            observing,
             activations,
             temp_active: BinaryHeap::new(),
             maybe_shutdown: Vec::new(),
@@ -219,7 +224,7 @@ where
             progcaster,
             pointstamp_tracker: tracker,
 
-            shared_progress: Rc::new(RefCell::new(SharedProgress::new(inputs, outputs))),
+            shared_progress: Rc::new(RefCell::new(shared)),
             scope_summary,
 
             progress_mode: worker.config().progress_mode,
@@ -249,6 +254,8 @@ where
 
     incomplete: Vec<bool>,   // the incompletion status of each child.
     incomplete_count: usize, // the number of incomplete children.
+
+    observing: usize, // direct children that currently need frontier changes
 
     // shared activations (including children).
     activations: Rc<RefCell<Activations>>,
@@ -337,19 +344,22 @@ where
             }
         }
 
-        // Transmit produced progress updates.
-        self.send_progress();
+        // While Demand has a deferred decrement, a change to our inputs can
+        // enable a send even if no child needs a frontier callback.
+        let retry = self.send_progress();
+        self.shared_progress.borrow_mut().interests.status =
+            FrontierStatus::Scope(retry || self.observing != 0);
 
         // If child scopes surface more final pointstamp updates we must re-execute.
         if !self.final_pointstamp.is_empty() {
             self.activations.borrow_mut().activate(&self.path[..]);
         }
 
-        // A subgraph is incomplete if any child is incomplete, or there are outstanding messages.
+        // A pending retry also keeps the scope alive until it can send.
         let incomplete = self.incomplete_count > 0;
         let tracking = self.pointstamp_tracker.tracking_anything();
 
-        incomplete || tracking
+        incomplete || tracking || retry
     }
 }
 
@@ -390,13 +400,23 @@ where
             }
         }
 
-        // Extract progress statements into either pre- or post-exchange buffers.
+        // Count this worker's changes as we drain them, before Demand can
+        // defer them or combine them with other updates.
         let outer_pushed = &mut self.shared_progress.borrow_mut().pushed[..];
-        if child.local {
-            child.extract_progress(&mut self.local_pointstamp, &mut self.temp_active, outer_pushed);
+        let pointstamps = if child.local { &mut self.local_pointstamp } else { &mut self.final_pointstamp };
+        let delta = child.extract_progress(pointstamps, &mut self.temp_active, outer_pushed);
+        let interests = &mut child.shared_progress.borrow_mut().interests;
+        if let FrontierStatus::Local { outputs, .. } = &mut interests.status {
+            *outputs += delta;
+            debug_assert!(*outputs >= 0);
         }
-        else {
-            child.extract_progress(&mut self.final_pointstamp, &mut self.temp_active, outer_pushed);
+
+        // Only this child's contribution can have changed, including on shutdown.
+        let observing = child.operator.is_some() && interests.any();
+        if child.observing != observing {
+            if observing { self.observing += 1; }
+            else         { self.observing -= 1; }
+            child.observing = observing;
         }
 
         incomplete
@@ -492,25 +512,19 @@ where
         self.pointstamp_tracker.propagate_all();
 
         // Drain propagated information into shared progress structure.
-        let (pushed, operators) = self.pointstamp_tracker.pushed();
+        let (pushed, _) = self.pointstamp_tracker.pushed();
         for ((location, time), diff) in pushed.drain() {
             self.maybe_shutdown.push(location.node);
             // Targets are actionable, sources are not.
             if let crate::progress::Port::Target(port) = location.port {
-                // Activate based on expressed frontier interest for this input.
-                let activate = match self.children[location.node].notify[port] {
-                    FrontierInterest::Always => true,
-                    FrontierInterest::IfCapability => { operators[location.node].cap_counts > 0 }
-                    FrontierInterest::Never => false,
-                };
-                if activate { self.temp_active.push(Reverse(location.node)); }
+                let child = &self.children[location.node];
+                let mut shared = child.shared_progress.borrow_mut();
+                if location.node != 0 && shared.interests.interested(port) {
+                    self.temp_active.push(Reverse(location.node));
+                }
 
                 // Keep this current independent of the interest.
-                self.children[location.node]
-                    .shared_progress
-                    .borrow_mut()
-                    .frontiers[port]
-                    .update(time, diff);
+                shared.frontiers[port].update(time, diff);
             }
         }
 
@@ -539,27 +553,30 @@ where
 
     /// Sends local progress updates to all workers.
     ///
-    /// This method does not guarantee that all of `self.local_pointstamps` are
-    /// sent, but that no blocking pointstamps remain
-    fn send_progress(&mut self) {
+    /// Returns whether a deferred decrement might need a retry on input advance.
+    fn send_progress(&mut self) -> bool {
 
         // If we are requested to eagerly send progress updates, or if there are
         // updates visible in the scope-wide frontier, we must send all updates.
+        let mut has_decrement = false;
         let must_send = self.progress_mode == ProgressMode::Eager || {
             let tracker = &mut self.pointstamp_tracker;
             self.local_pointstamp
                 .iter()
-                .any(|((location, time), diff)|
+                .any(|((location, time), diff)| {
+                    has_decrement |= *diff < 0;
                     // Must confirm the receipt of inbound messages.
                     location.node == 0 ||
                     // Only subtractions can require a scope-wide visibility check.
                     *diff < 0 && tracker.is_global(*location, time)
-                )
+                })
         };
 
         if must_send {
             self.progcaster.send(&mut self.local_pointstamp);
         }
+        // A send flushes the entire batch. Otherwise the scan visited every entry.
+        !must_send && has_decrement
     }
 }
 
@@ -606,7 +623,8 @@ where
 
         // Each child has expressed initial capabilities (their `shared_progress.internals`).
         // We introduce these into the progress tracker to determine the scope's initial
-        // internal capabilities.
+        // internal capabilities. These initial counts already include every
+        // worker, so they do not contribute to the worker-local tally.
         for child in self.children.iter_mut() {
             child.extract_progress(&mut self.final_pointstamp, &mut self.temp_active, &mut []);
         }
@@ -627,7 +645,7 @@ struct PerOperatorState<T: Timestamp> {
     id: usize,          // worker-unique identifier
 
     local: bool,        // indicates whether the operator will exchange data or not
-    notify: Vec<FrontierInterest>,
+    observing: bool,    // contribution to the parent's count at the end of the last activation
     inputs: usize,      // number of inputs to the operator
     outputs: usize,     // number of outputs from the operator
 
@@ -651,7 +669,7 @@ impl<T: Timestamp> PerOperatorState<T> {
             index:      0,
             id:         usize::MAX,
             local:      false,
-            notify:     vec![FrontierInterest::IfCapability; inputs],
+            observing:  false,
             inputs,
             outputs,
 
@@ -676,6 +694,7 @@ impl<T: Timestamp> PerOperatorState<T> {
         let inputs = scope.inputs();
         let outputs = scope.outputs();
         let notify = scope.notify_me().to_vec();
+        assert_eq!(notify.len(), inputs, "expected one frontier interest per input");
 
         let (internal_summary, shared_progress, operator) = scope.initialize();
 
@@ -686,6 +705,12 @@ impl<T: Timestamp> PerOperatorState<T> {
                 notify: notify.clone(),
             })
         }
+
+        let observing = {
+            let interests = &mut shared_progress.borrow_mut().interests;
+            interests.initialize(notify.into_boxed_slice());
+            interests.any()
+        };
 
         assert_eq!(
             internal_summary.len(),
@@ -705,7 +730,7 @@ impl<T: Timestamp> PerOperatorState<T> {
             index,
             id:                 identifier,
             local,
-            notify,
+            observing,
             inputs,
             outputs,
             edges:              vec![vec![]; outputs],
@@ -751,7 +776,7 @@ impl<T: Timestamp> PerOperatorState<T> {
             // If the operator is closed and we are reporting progress at it, something has surely gone wrong.
             if self.shared_progress.borrow_mut().frontiers.iter_mut().any(|x| !x.is_empty()) {
                 println!("Operator prematurely shut down: {}", self.name);
-                println!("  {:?}", self.notify);
+                println!("  {:?}", self.shared_progress.borrow().interests);
                 println!("  {:?}", self.shared_progress.borrow_mut().frontiers);
                 panic!();
             }
@@ -770,12 +795,12 @@ impl<T: Timestamp> PerOperatorState<T> {
         }
     }
 
-    /// Extracts shared progress information and converts to pointstamp changes.
+    /// Extracts progress information and returns the net change in output capability counts.
     ///
     /// `outer_pushed` holds the enclosing scope's own output marks: a marked output wired to the
     /// scope's outputs (node zero) marks them in turn, so that records leaving nested scopes
     /// reach their recipients in the same pass however many scope boundaries they cross.
-    fn extract_progress(&self, pointstamps: &mut ChangeBatch<(Location, T)>, temp_active: &mut BinaryHeap<Reverse<usize>>, outer_pushed: &mut [bool]) {
+    fn extract_progress(&self, pointstamps: &mut ChangeBatch<(Location, T)>, temp_active: &mut BinaryHeap<Reverse<usize>>, outer_pushed: &mut [bool]) -> i64 {
 
         let shared_progress = &mut *self.shared_progress.borrow_mut();
 
@@ -786,9 +811,11 @@ impl<T: Timestamp> PerOperatorState<T> {
                 pointstamps.update((target, time), -delta);
             }
         }
+        let mut capability_delta = 0;
         for (output, internal) in shared_progress.internals.iter_mut().enumerate() {
             let source = Location::new_source(self.index, output);
             for (time, delta) in internal.drain() {
+                capability_delta += delta;
                 pointstamps.update((source, time), delta);
             }
         }
@@ -812,6 +839,7 @@ impl<T: Timestamp> PerOperatorState<T> {
                 }
             }
         }
+        capability_delta
     }
 
     /// Test the validity of `self.shared_progress`.
