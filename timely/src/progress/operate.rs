@@ -54,9 +54,11 @@ pub trait Operate<T: Timestamp> {
     /// This must happen at this moment, as it is the only moment where an operator is allowed to
     /// safely "create" capabilities without basing them on other, prior capabilities.
     ///
-    /// Each worker installs these counts directly, even for a local operator.
-    /// Report the same initial sum across workers here and leave subsequent
-    /// worker-local changes for `schedule` to report.
+    /// Each worker installs these counts directly in its progress tracker without
+    /// broadcasting them. Report the same global counts on every worker.
+    /// For example, if each of two workers starts with one capability at the minimum,
+    /// both report `+2` at the minimum here. Leave any changes made by user logic
+    /// during construction for [`Schedule::schedule`] to report.
     fn initialize(self: Box<Self>) -> (Connectivity<T::Summary>, Rc<RefCell<SharedProgress<T>>>, Box<dyn Schedule>);
 
     /// Indicates for each input whether the operator should be invoked when that input's frontier changes.
