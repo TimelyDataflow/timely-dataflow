@@ -18,14 +18,24 @@ pub struct CommsGuard {
 
 impl Drop for CommsGuard {
     fn drop(&mut self) {
+        let mut first_panic: Option<&'static str> = None;
         for handle in self.send_guards.drain(..) {
-            handle.join().expect("Send thread panic");
+            if handle.join().is_err() && first_panic.is_none() {
+                first_panic = Some("Send thread panic");
+            }
         }
         // println!("SEND THREADS JOINED");
         for handle in self.recv_guards.drain(..) {
-            handle.join().expect("Recv thread panic");
+            if handle.join().is_err() && first_panic.is_none() {
+                first_panic = Some("Recv thread panic");
+            }
         }
         // println!("RECV THREADS JOINED");
+        if let Some(msg) = first_panic {
+            if !::std::thread::panicking() {
+                panic!("{}", msg);
+            }
+        }
     }
 }
 
@@ -132,4 +142,46 @@ pub fn initialize_networking_from_sockets<S: Stream + 'static>(
     }
 
     Ok((builders, CommsGuard { send_guards, recv_guards }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::CommsGuard;
+
+    #[test]
+    fn comms_guard_joins_all_threads_before_repanicking() {
+        let recv_finished = Arc::new(AtomicBool::new(false));
+        let recv_flag = Arc::clone(&recv_finished);
+        let guard = CommsGuard {
+            send_guards: vec![std::thread::spawn(|| panic!("send failed"))],
+            recv_guards: vec![std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                recv_flag.store(true, Ordering::SeqCst);
+            })],
+        };
+        let result = catch_unwind(AssertUnwindSafe(move || drop(guard)));
+        assert!(result.is_err());
+        assert!(recv_finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn comms_guard_drop_does_not_double_panic_while_unwinding() {
+        let recv_finished = Arc::new(AtomicBool::new(false));
+        let recv_flag = Arc::clone(&recv_finished);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = CommsGuard {
+                send_guards: vec![std::thread::spawn(|| panic!("send failed"))],
+                recv_guards: vec![std::thread::spawn(move || {
+                    recv_flag.store(true, Ordering::SeqCst);
+                })],
+            };
+            panic!("caller unwinding");
+        }));
+        assert!(result.is_err());
+        assert!(recv_finished.load(Ordering::SeqCst));
+    }
 }
