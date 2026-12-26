@@ -199,5 +199,98 @@ impl<'a: 'b, 'b, T: Timestamp, CB: ContainerBuilder, CT: CapabilityTrait<T>> Ses
 }
 
 impl<'a: 'b, 'b, T: Timestamp, CB: ContainerBuilder, CT: CapabilityTrait<T>> Drop for Session<'a, 'b, T, CB, CT> {
-    fn drop(&mut self) { self.flush() }
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.flush();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use timely_container::CapacityContainerBuilder;
+
+    use super::OutputBuilderSession;
+    use crate::communication::Push;
+    use crate::dataflow::channels::Message;
+    use crate::dataflow::channels::pushers::{Counter, Output, Tee};
+    use crate::dataflow::operators::CapabilityTrait;
+    use crate::progress::{ChangeBatch, Stamp};
+
+    struct TestCap;
+    impl CapabilityTrait<u64> for TestCap {
+        fn stamp(&self) -> Stamp<u64> { Stamp::from_elem(0u64) }
+        fn valid_for_output(&self, _: &Rc<RefCell<ChangeBatch<u64>>>, _: usize) -> bool { true }
+    }
+
+    #[test]
+    fn session_drop_flushes_staged_items_normally() {
+        struct CollectPusher {
+            items: Rc<RefCell<Vec<u64>>>,
+        }
+        impl Push<Message<u64, Vec<u64>>> for CollectPusher {
+            fn push(&mut self, element: &mut Option<Message<u64, Vec<u64>>>) {
+                if let Some(msg) = element.take() {
+                    self.items.borrow_mut().extend(msg.data);
+                }
+            }
+        }
+
+        let items = Rc::new(RefCell::new(Vec::new()));
+        let (tee, helper) = Tee::<u64, Vec<u64>>::new();
+        helper.add_pusher(CollectPusher { items: Rc::clone(&items) });
+        let internal = Rc::new(RefCell::new(ChangeBatch::new()));
+        let mut output = Output::new(Counter::new(tee), internal, 0);
+        let mut builder = CapacityContainerBuilder::<Vec<u64>>::default();
+        {
+            let mut wrapper = OutputBuilderSession {
+                session: output.activate(),
+                builder: &mut builder,
+            };
+            let mut session = wrapper.session(&TestCap);
+            session.give(1u64);
+            session.give(2u64);
+        }
+        assert_eq!(&*items.borrow(), &[1, 2]);
+    }
+
+    #[test]
+    fn session_drop_does_not_double_panic_while_unwinding() {
+        struct PoisonedPusher {
+            pushes: Arc<AtomicUsize>,
+        }
+        impl Push<Message<u64, Vec<u64>>> for PoisonedPusher {
+            fn push(&mut self, element: &mut Option<Message<u64, Vec<u64>>>) {
+                if element.is_some() {
+                    self.pushes.fetch_add(1, Ordering::SeqCst);
+                    panic!("MergeQueue poisoned.");
+                }
+            }
+        }
+
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let push_count = Arc::clone(&pushes);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let (tee, helper) = Tee::<u64, Vec<u64>>::new();
+            helper.add_pusher(PoisonedPusher { pushes: push_count });
+            let internal = Rc::new(RefCell::new(ChangeBatch::new()));
+            let mut output = Output::new(Counter::new(tee), internal, 0);
+            let mut builder = CapacityContainerBuilder::<Vec<u64>>::default();
+            let mut wrapper = OutputBuilderSession {
+                session: output.activate(),
+                builder: &mut builder,
+            };
+            let mut session = wrapper.session(&TestCap);
+            session.give(42u64);
+            panic!("operator unwinding with staged output");
+        }));
+        assert!(result.is_err());
+        assert_eq!(pushes.load(Ordering::SeqCst), 0);
+    }
 }
