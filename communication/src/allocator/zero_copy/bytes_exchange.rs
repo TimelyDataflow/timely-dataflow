@@ -239,6 +239,76 @@ impl<P: BytesPush> SendEndpoint<P> {
 
 impl<P: BytesPush> Drop for SendEndpoint<P> {
     fn drop(&mut self) {
-        self.send_buffer();
+        if !::std::thread::panicking() {
+            self.send_buffer();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    use super::{BytesPull, MergeQueue, SendEndpoint};
+    use crate::allocator::zero_copy::bytes_slab::BytesRefill;
+    use crate::buzzer::Buzzer;
+
+    fn test_refill() -> BytesRefill {
+        BytesRefill {
+            logic: Arc::new(|len| Box::new(vec![0u8; len])),
+            limit: None,
+        }
+    }
+
+    fn poisoned_merge_queue() -> MergeQueue {
+        let (push, pull) = MergeQueue::new_pair(Buzzer::default(), None, None);
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            let _pull = pull;
+            panic!("peer thread panicked");
+        }));
+        push
+    }
+
+    #[test]
+    fn send_endpoint_drop_flushes_staged_bytes_normally() {
+        let (push, mut pull) = MergeQueue::new_pair(Buzzer::default(), None, None);
+        {
+            let mut endpoint = SendEndpoint::new(push, test_refill());
+            endpoint.reserve(4)[..4].copy_from_slice(b"test");
+            endpoint.buffer.make_valid(4);
+        }
+        let mut drained = Vec::new();
+        pull.drain_into(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(&drained[0][..], b"test");
+    }
+
+    #[test]
+    fn send_endpoint_drop_does_not_double_panic_while_unwinding() {
+        let push = poisoned_merge_queue();
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let mut endpoint = SendEndpoint::new(push, test_refill());
+            endpoint.reserve(4)[..4].copy_from_slice(b"test");
+            endpoint.buffer.make_valid(4);
+            panic!("worker unwinding after peer loss");
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn multiple_poisoned_send_endpoints_drop_without_double_panic() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut endpoints = vec![
+                SendEndpoint::new(poisoned_merge_queue(), test_refill()),
+                SendEndpoint::new(poisoned_merge_queue(), test_refill()),
+            ];
+            for endpoint in &mut endpoints {
+                endpoint.reserve(4)[..4].copy_from_slice(b"test");
+                endpoint.buffer.make_valid(4);
+            }
+            drop(endpoints);
+        }));
+        assert!(result.is_err());
     }
 }

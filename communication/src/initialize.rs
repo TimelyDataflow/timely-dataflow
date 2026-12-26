@@ -440,9 +440,77 @@ impl<T:Send+'static> WorkerGuards<T> {
 
 impl<T:Send+'static> Drop for WorkerGuards<T> {
     fn drop(&mut self) {
+        let mut panicked = false;
         for guard in self.guards.drain(..) {
-            guard.join().expect("Worker panic");
+            if guard.join().is_err() {
+                panicked = true;
+            }
         }
         // println!("WORKER THREADS JOINED");
+        if panicked && !std::thread::panicking() {
+            panic!("Worker panic");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use super::WorkerGuards;
+
+    #[test]
+    fn worker_guards_joins_all_threads_before_repanicking() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker1_finished = Arc::new(AtomicBool::new(false));
+        let worker1_flag = Arc::clone(&worker1_finished);
+
+        let guards = WorkerGuards {
+            guards: vec![
+                std::thread::spawn(move || {
+                    let _signal_on_unwind = tx;
+                    panic!("worker 0 failed");
+                }),
+                std::thread::spawn(move || {
+                    // Wait until worker 0 has unwound so worker 1 cannot finish early.
+                    let _ = rx.recv();
+                    worker1_flag.store(true, Ordering::SeqCst);
+                }),
+            ],
+            others: Box::new(()),
+        };
+
+        let result = catch_unwind(AssertUnwindSafe(move || drop(guards)));
+        assert!(result.is_err());
+        assert!(worker1_finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn worker_guards_drop_does_not_double_panic_while_unwinding() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker1_finished = Arc::new(AtomicBool::new(false));
+        let worker1_flag = Arc::clone(&worker1_finished);
+
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _guards = WorkerGuards {
+                guards: vec![
+                    std::thread::spawn(move || {
+                        let _signal_on_unwind = tx;
+                        panic!("worker 0 failed");
+                    }),
+                    std::thread::spawn(move || {
+                        let _ = rx.recv();
+                        worker1_flag.store(true, Ordering::SeqCst);
+                    }),
+                ],
+                others: Box::new(()),
+            };
+            panic!("caller unwinding");
+        }));
+
+        assert!(result.is_err());
+        assert!(worker1_finished.load(Ordering::SeqCst));
     }
 }

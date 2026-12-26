@@ -533,6 +533,82 @@ impl<T: Timestamp, CB: ContainerBuilder<Container: Clone>> Default for Handle<T,
 
 impl<T:Timestamp, CB: ContainerBuilder<Container: Clone>> Drop for Handle<T, CB> {
     fn drop(&mut self) {
-        self.close_epoch();
+        if !std::thread::panicking() {
+            self.close_epoch();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::Handle;
+    use crate::communication::Push;
+    use crate::dataflow::channels::Message;
+    use crate::dataflow::channels::pushers::{Counter, Tee};
+
+    #[test]
+    fn handle_drop_flushes_and_closes_epoch_normally() {
+        struct CollectPusher {
+            items: Rc<RefCell<Vec<u64>>>,
+            dones: Rc<RefCell<usize>>,
+        }
+        impl Push<Message<u64, Vec<u64>>> for CollectPusher {
+            fn push(&mut self, element: &mut Option<Message<u64, Vec<u64>>>) {
+                if let Some(msg) = element.take() {
+                    self.items.borrow_mut().extend(msg.data);
+                } else {
+                    *self.dones.borrow_mut() += 1;
+                }
+            }
+        }
+
+        let items = Rc::new(RefCell::new(Vec::new()));
+        let dones = Rc::new(RefCell::new(0usize));
+        let (tee, helper) = Tee::<u64, Vec<u64>>::new();
+        helper.add_pusher(CollectPusher {
+            items: Rc::clone(&items),
+            dones: Rc::clone(&dones),
+        });
+        {
+            let mut handle = Handle::<u64, _>::new();
+            handle.pushers.push(Counter::new(tee));
+            handle.send(7u64);
+        }
+        assert_eq!(&*items.borrow(), &[7]);
+        assert_eq!(*dones.borrow(), 1);
+    }
+
+    #[test]
+    fn handle_drop_does_not_double_panic_while_unwinding() {
+        struct PoisonedPusher {
+            pushes: Arc<AtomicUsize>,
+        }
+        impl Push<Message<u64, Vec<u64>>> for PoisonedPusher {
+            fn push(&mut self, element: &mut Option<Message<u64, Vec<u64>>>) {
+                if element.is_some() {
+                    self.pushes.fetch_add(1, Ordering::SeqCst);
+                    panic!("MergeQueue poisoned.");
+                }
+            }
+        }
+
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let push_count = Arc::clone(&pushes);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let (tee, helper) = Tee::<u64, Vec<u64>>::new();
+            helper.add_pusher(PoisonedPusher { pushes: push_count });
+            let mut handle = Handle::<u64, _>::new();
+            handle.pushers.push(Counter::new(tee));
+            handle.send(7u64);
+            panic!("caller unwinding with staged input");
+        }));
+        assert!(result.is_err());
+        assert_eq!(pushes.load(Ordering::SeqCst), 0);
     }
 }
