@@ -72,4 +72,4 @@ workspace's dependency tree, this crate is intentionally excluded from the
 workspace via `[workspace.exclude]` in the root `Cargo.toml`. CI builds it
 explicitly with `--manifest-path` (see `.github/workflows/test.yml`).
 
-[`wasm-bindgen`]: https://rustwasm.github.io/wasm-bindgen/
+[`wasm-bindgen`]: https://wasm-bindgen.github.io/wasm-bindgen/
